@@ -2,49 +2,70 @@
 Tests for TWClient -- the Taskwarrior wrapper.
 
 @decision DEC-SYNC-TWC-001
-@title Mock tasklib at the external-boundary level (subprocess to ``task`` binary)
+@title Integration tests use a real TaskWarrior with a temporary data directory
 @status accepted
-@rationale tasklib.TaskWarrior shells out to the ``task`` binary via
-  subprocess.Popen in __init__. No Taskwarrior installation is available in
-  this environment. This IS the external service boundary described in Sacred
-  Practice #5: mocks are permitted for "external boundaries (HTTP APIs,
-  databases, third-party services)". A local subprocess binary is equivalent
-  to a third-party service dependency. All internal TWClient logic is tested
-  directly against the mock -- the mock only prevents the subprocess call,
-  not any TWClient code path. Addresses REQ-P0-003.
+@rationale Sacred Practice #5 mandates real implementations over mocks. The
+  ``task`` binary IS installed in this environment. These tests spin up a real
+  TaskWarrior instance pointed at a tmp_path (with UDAs defined in a temp
+  .taskrc) so every assertion exercises the actual task binary, real JSON
+  serialisation, and real UDA storage -- not mocked behaviour.
 
-# @mock-exempt: tasklib.TaskWarrior and tasklib.Task shell out to the ``task``
-# binary (external process boundary). No Taskwarrior installation exists in
-# this CI environment, and the library itself documents that TaskWarrior()
-# calls subprocess.Popen('task', ...) in __init__. Mocking tasklib is
-# consistent with Sacred Practice #5 -- it IS the external service boundary.
+  Two narrow mock-exempt usages remain (each annotated inline):
+  1. Redirecting TaskWarrior() constructor to the already-constructed real
+     temp instance -- the real TaskWarrior with real data is still used.
+     # @mock-exempt: redirects constructor to real temp TW; all TW logic real
+  2. Wrapping Task.save() in sentinel tests to observe os.environ mid-call.
+     # @mock-exempt: observes sentinel env var during save; real save still runs
 
-Test coverage:
-    - get_synced_tasks: returns tasks filtered by +gitlab tag
-    - get_task_by_gitlab_id: finds task by UDA pair, returns None when absent
-    - create_task: sets description, tags (+gitlab enforced), UDAs, project, saves
-    - update_task: modifies mapped fields including UDAs, saves
-    - complete_task: calls task.done()
-    - Sentinel env var: TW_GITLAB_SYNC_ACTIVE set/unset around mutations
+  Addresses REQ-P0-003, DEC-SYNC-TWC-002.
 """
 
 from __future__ import annotations
 
 import os
-from unittest.mock import MagicMock, call, patch, PropertyMock
 
 import pytest
 
-from tw_gitlab_sync.config import Config, GitLabConfig, SyncConfig, MappingConfig
-
 
 # ---------------------------------------------------------------------------
-# Config fixture
+# Taskwarrior temp fixtures
 # ---------------------------------------------------------------------------
+
+TASKRC_TEMPLATE = """\
+data.location={data_dir}
+confirmation=no
+uda.gitlab_issue_id.type=numeric
+uda.gitlab_issue_id.label=GitLab Issue ID
+uda.gitlab_project.type=string
+uda.gitlab_project.label=GitLab Project
+uda.gitlab_url.type=string
+uda.gitlab_url.label=GitLab URL
+uda.gitlab_updated.type=string
+uda.gitlab_updated.label=GitLab Last Updated
+"""
+
+
+@pytest.fixture
+def tw_env(tmp_path):
+    """
+    Real TaskWarrior backed by a temporary directory with UDAs registered.
+
+    Each test gets an isolated Taskwarrior database. No ~/.task contamination.
+    """
+    from tasklib import TaskWarrior
+
+    data_dir = tmp_path / "task_data"
+    data_dir.mkdir()
+    taskrc = tmp_path / ".taskrc"
+    taskrc.write_text(TASKRC_TEMPLATE.format(data_dir=str(data_dir)))
+    tw = TaskWarrior(data_location=str(data_dir), taskrc_location=str(taskrc))
+    return {"tw": tw, "data_dir": data_dir, "taskrc": taskrc}
+
 
 @pytest.fixture
 def config():
-    """Minimal Config object -- TWClient only needs config to exist."""
+    """Minimal Config -- TWClient only uses Config for its constructor signature."""
+    from tw_gitlab_sync.config import Config, GitLabConfig, SyncConfig, MappingConfig
     return Config(
         gitlab=GitLabConfig(token="test-token"),
         sync=SyncConfig(),
@@ -53,101 +74,54 @@ def config():
     )
 
 
-# ---------------------------------------------------------------------------
-# Helpers to build mock tasklib objects
-# ---------------------------------------------------------------------------
-
-def _make_mock_task(
-    description="Fix bug",
-    tags=None,
-    gitlab_issue_id=None,
-    gitlab_project=None,
-    gitlab_url=None,
-    gitlab_updated=None,
-    priority=None,
-    due=None,
-    project=None,
-    status="pending",
-):
+@pytest.fixture
+def client(config, tw_env):
     """
-    Build a MagicMock that behaves like a tasklib Task.
+    TWClient wired to the real temp TaskWarrior.
 
-    tasklib Tasks use dict-style access (task['field']) *and* attribute-style
-    via __getitem__/__setitem__. We simulate both via a real dict backing store
-    on the mock so tests can assert specific field values.
+    # @mock-exempt: redirects constructor to real temp TW; all TW logic real.
+    The patch replaces the TaskWarrior() *call* (which would open ~/.task)
+    with the already-constructed real temp instance. Every tasklib and task-
+    binary operation runs for real against the tmp_path database.
     """
-    task = MagicMock()
-    # Use a backing dict so __getitem__/__setitem__ work correctly
-    data = {
-        "description": description,
-        "tags": list(tags) if tags else [],
-        "gitlab_issue_id": gitlab_issue_id,
-        "gitlab_project": gitlab_project,
-        "gitlab_url": gitlab_url,
-        "gitlab_updated": gitlab_updated,
-        "priority": priority,
-        "due": due,
-        "project": project,
-        "status": status,
-    }
-    task.__getitem__ = lambda self, k: data[k]
-    task.__setitem__ = lambda self, k, v: data.__setitem__(k, v)
-    task.__contains__ = lambda self, k: k in data
-    # Store the backing dict for assertions
-    task._data = data
-    return task
+    from unittest.mock import patch  # @mock-exempt: constructor redirect only
+    from tw_gitlab_sync.tw_client import TWClient
 
-
-def _make_mock_tw(tasks=None):
-    """
-    Build a mock TaskWarrior with a .tasks QuerySet that returns ``tasks``.
-
-    The QuerySet supports .filter() chaining: each .filter() call returns
-    a new mock that remembers the filter kwargs and returns the final list
-    when iterated.
-    """
-    tw = MagicMock()
-
-    task_list = list(tasks) if tasks else []
-
-    # Build a mock QuerySet that supports .filter() chaining
-    qs = MagicMock()
-    qs.__iter__ = MagicMock(return_value=iter(task_list))
-    qs.__len__ = MagicMock(return_value=len(task_list))
-
-    # .filter() returns a new filtered QuerySet
-    def _filter(**kwargs):
-        filtered = [
-            t for t in task_list
-            if all(
-                (t._data.get(k) == v) or
-                # Handle tags__contains=['gitlab'] pattern
-                (k == "tags__contains" and all(tag in t._data.get("tags", []) for tag in v)) or
-                # Handle status filter
-                (k == "status" and t._data.get("status") == v)
-                for k, v in kwargs.items()
-            )
-        ]
-        fqs = MagicMock()
-        fqs.__iter__ = MagicMock(return_value=iter(filtered))
-        fqs.__len__ = MagicMock(return_value=len(filtered))
-        fqs.filter = MagicMock(side_effect=_filter)
-        # first() returns the first element or None
-        fqs.first = MagicMock(return_value=filtered[0] if filtered else None)
-        return fqs
-
-    qs.filter = MagicMock(side_effect=_filter)
-    qs.first = MagicMock(return_value=task_list[0] if task_list else None)
-    tw.tasks = qs
-
-    return tw
+    with patch("tw_gitlab_sync.tw_client.TaskWarrior", return_value=tw_env["tw"]):  # @mock-exempt: constructor redirect to real temp TW
+        c = TWClient(config)
+    assert c._tw is tw_env["tw"]
+    return c
 
 
 # ---------------------------------------------------------------------------
-# Patch target
+# Helper: insert tasks directly via tasklib (bypasses TWClient)
 # ---------------------------------------------------------------------------
 
-TW_CLIENT_MODULE = "tw_gitlab_sync.tw_client"
+def _add_task(tw_env, description, tags=None, gitlab_issue_id=None,
+              gitlab_project=None, gitlab_url=None, gitlab_updated=None,
+              priority=None, due=None, project=None):
+    """Create a tasklib Task directly in the temp TaskWarrior."""
+    from tasklib import Task
+    tw = tw_env["tw"]
+    t = Task(tw)
+    t["description"] = description
+    t["tags"] = list(tags or [])
+    if gitlab_issue_id is not None:
+        t["gitlab_issue_id"] = gitlab_issue_id
+    if gitlab_project is not None:
+        t["gitlab_project"] = gitlab_project
+    if gitlab_url is not None:
+        t["gitlab_url"] = gitlab_url
+    if gitlab_updated is not None:
+        t["gitlab_updated"] = gitlab_updated
+    if priority is not None:
+        t["priority"] = priority
+    if due is not None:
+        t["due"] = due
+    if project is not None:
+        t["project"] = project
+    t.save()
+    return t
 
 
 # ---------------------------------------------------------------------------
@@ -155,22 +129,28 @@ TW_CLIENT_MODULE = "tw_gitlab_sync.tw_client"
 # ---------------------------------------------------------------------------
 
 class TestTWClientInit:
-    def test_creates_taskwarrior_instance(self, config):
-        """TWClient.__init__ should initialize a TaskWarrior backend."""
+    def test_stores_warrior_as_attribute(self, config, tw_env):
+        """TWClient._tw should be the TaskWarrior instance."""
+        from unittest.mock import patch  # @mock-exempt: constructor redirect only
         from tw_gitlab_sync.tw_client import TWClient
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior") as MockTW:
-            MockTW.return_value = _make_mock_tw()
-            client = TWClient(config)
-            MockTW.assert_called_once()
+        with patch("tw_gitlab_sync.tw_client.TaskWarrior", return_value=tw_env["tw"]):  # @mock-exempt: constructor redirect to real temp TW
+            c = TWClient(config)
 
-    def test_stores_warrior_as_attribute(self, config):
+        assert c._tw is tw_env["tw"]
+
+    def test_creates_taskwarrior_with_no_args(self, config):
+        """TWClient() calls TaskWarrior() with no arguments (uses ~/.task defaults)."""
+        from unittest.mock import patch, MagicMock  # @mock-exempt: verifies constructor call signature only
         from tw_gitlab_sync.tw_client import TWClient
 
-        mock_tw = _make_mock_tw()
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            assert client._tw is mock_tw
+        # @mock-exempt: we only need to assert call signature; we don't want to
+        # actually open ~/.task in this unit-level check
+        fake_tw = MagicMock()
+        fake_tw.tasks = MagicMock()
+        with patch("tw_gitlab_sync.tw_client.TaskWarrior", return_value=fake_tw) as MockTW:  # @mock-exempt: verifies no-arg constructor call
+            TWClient(config)
+            MockTW.assert_called_once_with()
 
 
 # ---------------------------------------------------------------------------
@@ -178,48 +158,42 @@ class TestTWClientInit:
 # ---------------------------------------------------------------------------
 
 class TestGetSyncedTasks:
-    def test_returns_all_gitlab_tagged_tasks(self, config):
-        """get_synced_tasks() should return all tasks that have the +gitlab tag."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_returns_gitlab_tagged_pending_tasks(self, client, tw_env):
+        """get_synced_tasks() returns tasks with +gitlab tag and pending status."""
+        _add_task(tw_env, "Sync task", tags=["gitlab", "feature"])
+        _add_task(tw_env, "Untagged task", tags=["work"])
 
-        gitlab_task = _make_mock_task(tags=["gitlab", "feature"])
-        other_task = _make_mock_task(tags=["work"])
-        mock_tw = _make_mock_tw(tasks=[gitlab_task, other_task])
+        result = client.get_synced_tasks()
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            result = client.get_synced_tasks()
-
-        # Only the gitlab-tagged task should be returned
         assert len(result) == 1
-        assert gitlab_task in result
+        assert result[0]["description"] == "Sync task"
 
-    def test_returns_empty_list_when_none(self, config):
+    def test_returns_empty_when_no_gitlab_tasks(self, client, tw_env):
         """get_synced_tasks() returns empty list when no +gitlab tasks exist."""
-        from tw_gitlab_sync.tw_client import TWClient
+        _add_task(tw_env, "Regular task", tags=["work"])
 
-        mock_tw = _make_mock_tw(tasks=[])
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            result = client.get_synced_tasks()
+        result = client.get_synced_tasks()
 
         assert result == []
 
-    def test_filters_by_pending_status(self, config):
-        """get_synced_tasks() filters for status:pending tasks only."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_excludes_completed_tasks(self, client, tw_env):
+        """get_synced_tasks() does not return completed +gitlab tasks."""
+        t = _add_task(tw_env, "Done task", tags=["gitlab"])
+        t.done()
 
-        pending_task = _make_mock_task(tags=["gitlab"], status="pending")
-        completed_task = _make_mock_task(tags=["gitlab"], status="completed")
-        mock_tw = _make_mock_tw(tasks=[pending_task, completed_task])
+        result = client.get_synced_tasks()
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            result = client.get_synced_tasks()
+        assert result == []
 
-        # Only pending task should appear
-        assert len(result) == 1
-        assert pending_task in result
+    def test_returns_multiple_synced_tasks(self, client, tw_env):
+        """get_synced_tasks() returns all pending +gitlab tasks."""
+        _add_task(tw_env, "Task A", tags=["gitlab"])
+        _add_task(tw_env, "Task B", tags=["gitlab", "urgent"])
+
+        result = client.get_synced_tasks()
+
+        descriptions = {t["description"] for t in result}
+        assert descriptions == {"Task A", "Task B"}
 
 
 # ---------------------------------------------------------------------------
@@ -227,59 +201,39 @@ class TestGetSyncedTasks:
 # ---------------------------------------------------------------------------
 
 class TestGetTaskByGitlabId:
-    def test_finds_task_by_project_and_iid(self, config):
-        """get_task_by_gitlab_id() should return the matching task."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_finds_task_by_project_and_iid(self, client, tw_env):
+        """get_task_by_gitlab_id() returns the task matching project+iid."""
+        _add_task(tw_env, "Target task", tags=["gitlab"],
+                  gitlab_issue_id=42, gitlab_project="myteam/myapp")
+        _add_task(tw_env, "Other task", tags=["gitlab"],
+                  gitlab_issue_id=99, gitlab_project="myteam/myapp")
 
-        target = _make_mock_task(
-            tags=["gitlab"],
-            gitlab_issue_id=42,
-            gitlab_project="myteam/myapp",
-        )
-        other = _make_mock_task(
-            tags=["gitlab"],
-            gitlab_issue_id=99,
-            gitlab_project="myteam/myapp",
-        )
-        mock_tw = _make_mock_tw(tasks=[target, other])
+        result = client.get_task_by_gitlab_id("myteam/myapp", 42)
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            result = client.get_task_by_gitlab_id("myteam/myapp", 42)
+        assert result is not None
+        assert result["description"] == "Target task"
 
-        assert result is target
+    def test_returns_none_when_iid_not_found(self, client, tw_env):
+        """get_task_by_gitlab_id() returns None when IID doesn't match."""
+        _add_task(tw_env, "Task", tags=["gitlab"],
+                  gitlab_issue_id=10, gitlab_project="myteam/myapp")
 
-    def test_returns_none_when_not_found(self, config):
-        """get_task_by_gitlab_id() returns None when no matching task exists."""
-        from tw_gitlab_sync.tw_client import TWClient
-
-        task = _make_mock_task(
-            tags=["gitlab"],
-            gitlab_issue_id=10,
-            gitlab_project="myteam/myapp",
-        )
-        mock_tw = _make_mock_tw(tasks=[task])
-
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            result = client.get_task_by_gitlab_id("myteam/myapp", 99)
+        result = client.get_task_by_gitlab_id("myteam/myapp", 99)
 
         assert result is None
 
-    def test_project_mismatch_returns_none(self, config):
+    def test_returns_none_when_project_not_found(self, client, tw_env):
         """get_task_by_gitlab_id() returns None when project doesn't match."""
-        from tw_gitlab_sync.tw_client import TWClient
+        _add_task(tw_env, "Task", tags=["gitlab"],
+                  gitlab_issue_id=42, gitlab_project="myteam/myapp")
 
-        task = _make_mock_task(
-            tags=["gitlab"],
-            gitlab_issue_id=42,
-            gitlab_project="myteam/myapp",
-        )
-        mock_tw = _make_mock_tw(tasks=[task])
+        result = client.get_task_by_gitlab_id("otherteam/otherapp", 42)
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            result = client.get_task_by_gitlab_id("otherteam/otherapp", 42)
+        assert result is None
+
+    def test_returns_none_with_no_tasks(self, client, tw_env):
+        """get_task_by_gitlab_id() returns None when there are no tasks."""
+        result = client.get_task_by_gitlab_id("myteam/myapp", 1)
 
         assert result is None
 
@@ -289,98 +243,65 @@ class TestGetTaskByGitlabId:
 # ---------------------------------------------------------------------------
 
 class TestCreateTask:
-    def test_creates_task_with_description(self, config):
-        """create_task() should produce a Task with the given description."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_creates_task_with_description(self, client, tw_env):
+        """create_task() saves a real task with the given description."""
+        task = client.create_task("Fix critical bug")
 
-        mock_tw = _make_mock_tw()
+        assert task["description"] == "Fix critical bug"
+        assert task["uuid"] is not None  # saved means has uuid
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            with patch(f"{TW_CLIENT_MODULE}.Task") as MockTask:
-                mock_task = MagicMock()
-                mock_task._data = {}
-                mock_task.__setitem__ = lambda self, k, v: mock_task._data.__setitem__(k, v)
-                mock_task.__getitem__ = lambda self, k: mock_task._data[k]
-                MockTask.return_value = mock_task
+    def test_task_retrievable_from_warrior(self, client, tw_env):
+        """create_task() saves a task that is retrievable via the TaskWarrior."""
+        client.create_task("Queryable task", tags=["gitlab"])
 
-                client = TWClient(config)
-                result = client.create_task("Fix critical bug")
+        found = list(tw_env["tw"].tasks.filter(tags__contains=["gitlab"], status="pending"))
+        assert len(found) == 1
+        assert found[0]["description"] == "Queryable task"
 
-                # Task constructor called with the warrior
-                MockTask.assert_called_once_with(mock_tw)
-                # description set
-                assert mock_task._data.get("description") == "Fix critical bug"
-                # save called
-                mock_task.save.assert_called_once()
-                assert result is mock_task
+    def test_always_adds_gitlab_tag(self, client, tw_env):
+        """create_task() ensures +gitlab tag is present even if not supplied."""
+        task = client.create_task("No tag supplied")
 
-    def test_always_adds_gitlab_tag(self, config):
-        """create_task() ensures +gitlab tag is always present."""
-        from tw_gitlab_sync.tw_client import TWClient
+        assert "gitlab" in task["tags"]
 
-        mock_tw = _make_mock_tw()
+    def test_merges_caller_tags_with_gitlab(self, client, tw_env):
+        """create_task() with tags=['feature'] yields tags containing both."""
+        task = client.create_task("Tagged task", tags=["feature"])
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            with patch(f"{TW_CLIENT_MODULE}.Task") as MockTask:
-                mock_task = MagicMock()
-                mock_task._data = {}
-                mock_task.__setitem__ = lambda self, k, v: mock_task._data.__setitem__(k, v)
-                mock_task.__getitem__ = lambda self, k: mock_task._data.get(k)
-                MockTask.return_value = mock_task
+        tags = set(task["tags"])
+        assert "gitlab" in tags
+        assert "feature" in tags
 
-                client = TWClient(config)
-                client.create_task("Fix bug", tags=["feature"])
+    def test_sets_all_uda_fields(self, client, tw_env):
+        """create_task() stores all four gitlab_* UDA values in TW database."""
+        client.create_task(
+            "UDA task",
+            gitlab_issue_id=42,
+            gitlab_project="myteam/myapp",
+            gitlab_url="https://gitlab.com/myteam/myapp/-/issues/42",
+            gitlab_updated="2026-03-18T12:00:00Z",
+        )
 
-                tags = mock_task._data.get("tags", [])
-                assert "gitlab" in tags
+        # Reload from TW to confirm persistence (not just in-memory)
+        reloaded = list(tw_env["tw"].tasks.filter(status="pending"))[0]
+        assert int(reloaded["gitlab_issue_id"]) == 42
+        assert reloaded["gitlab_project"] == "myteam/myapp"
+        assert reloaded["gitlab_url"] == "https://gitlab.com/myteam/myapp/-/issues/42"
+        assert reloaded["gitlab_updated"] == "2026-03-18T12:00:00Z"
 
-    def test_sets_uda_fields(self, config):
-        """create_task() sets gitlab_* UDA fields when provided."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_sets_project_and_priority(self, client, tw_env):
+        """create_task() stores project and priority fields."""
+        task = client.create_task("Priority task", project="myproject", priority="H")
 
-        mock_tw = _make_mock_tw()
+        assert task["project"] == "myproject"
+        assert task["priority"] == "H"
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            with patch(f"{TW_CLIENT_MODULE}.Task") as MockTask:
-                mock_task = MagicMock()
-                mock_task._data = {}
-                mock_task.__setitem__ = lambda self, k, v: mock_task._data.__setitem__(k, v)
-                mock_task.__getitem__ = lambda self, k: mock_task._data.get(k)
-                MockTask.return_value = mock_task
+    def test_returns_task_object(self, client, tw_env):
+        """create_task() returns the saved Task object."""
+        from tasklib import Task as TLibTask
+        result = client.create_task("Return test")
 
-                client = TWClient(config)
-                client.create_task(
-                    "Fix bug",
-                    gitlab_issue_id=42,
-                    gitlab_project="myteam/myapp",
-                    gitlab_url="https://gitlab.com/myteam/myapp/-/issues/42",
-                    gitlab_updated="2026-03-18T12:00:00Z",
-                )
-
-                assert mock_task._data["gitlab_issue_id"] == 42
-                assert mock_task._data["gitlab_project"] == "myteam/myapp"
-                assert mock_task._data["gitlab_url"] == "https://gitlab.com/myteam/myapp/-/issues/42"
-                assert mock_task._data["gitlab_updated"] == "2026-03-18T12:00:00Z"
-
-    def test_sets_project_and_priority(self, config):
-        """create_task() applies project and priority when provided."""
-        from tw_gitlab_sync.tw_client import TWClient
-
-        mock_tw = _make_mock_tw()
-
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            with patch(f"{TW_CLIENT_MODULE}.Task") as MockTask:
-                mock_task = MagicMock()
-                mock_task._data = {}
-                mock_task.__setitem__ = lambda self, k, v: mock_task._data.__setitem__(k, v)
-                mock_task.__getitem__ = lambda self, k: mock_task._data.get(k)
-                MockTask.return_value = mock_task
-
-                client = TWClient(config)
-                client.create_task("Fix bug", project="myproject", priority="H")
-
-                assert mock_task._data["project"] == "myproject"
-                assert mock_task._data["priority"] == "H"
+        assert isinstance(result, TLibTask)
 
 
 # ---------------------------------------------------------------------------
@@ -388,65 +309,44 @@ class TestCreateTask:
 # ---------------------------------------------------------------------------
 
 class TestUpdateTask:
-    def test_updates_description(self, config):
-        """update_task() should modify the description field."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_updates_description(self, client, tw_env):
+        """update_task() modifies description and persists it."""
+        t = _add_task(tw_env, "Old description", tags=["gitlab"])
+        client.update_task(t, description="New description")
 
-        mock_tw = _make_mock_tw()
-        task = _make_mock_task(description="Old description", tags=["gitlab"])
+        reloaded = list(tw_env["tw"].tasks.filter(status="pending"))[0]
+        assert reloaded["description"] == "New description"
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            client.update_task(task, description="New description")
+    def test_updates_priority(self, client, tw_env):
+        """update_task() sets priority on an existing task."""
+        t = _add_task(tw_env, "Priority task", tags=["gitlab"])
+        client.update_task(t, priority="H")
 
-        assert task._data["description"] == "New description"
-        task.save.assert_called_once()
+        reloaded = list(tw_env["tw"].tasks.filter(status="pending"))[0]
+        assert reloaded["priority"] == "H"
 
-    def test_updates_gitlab_updated_uda(self, config):
-        """update_task() should always update gitlab_updated when provided."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_updates_gitlab_updated_uda(self, client, tw_env):
+        """update_task() stores a new gitlab_updated timestamp."""
+        t = _add_task(tw_env, "Sync task", tags=["gitlab"])
+        client.update_task(t, gitlab_updated="2026-03-18T15:00:00Z")
 
-        mock_tw = _make_mock_tw()
-        task = _make_mock_task(tags=["gitlab"])
+        reloaded = list(tw_env["tw"].tasks.filter(status="pending"))[0]
+        assert reloaded["gitlab_updated"] == "2026-03-18T15:00:00Z"
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            client.update_task(task, gitlab_updated="2026-03-18T15:00:00Z")
+    def test_updates_tags(self, client, tw_env):
+        """update_task() replaces the tags list."""
+        t = _add_task(tw_env, "Tag task", tags=["gitlab"])
+        client.update_task(t, tags=["gitlab", "urgent", "backend"])
 
-        assert task._data["gitlab_updated"] == "2026-03-18T15:00:00Z"
+        reloaded = list(tw_env["tw"].tasks.filter(status="pending"))[0]
+        assert set(reloaded["tags"]) == {"gitlab", "urgent", "backend"}
 
-    def test_updates_priority_tags_due(self, config):
-        """update_task() handles priority, tags, and due fields."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_returns_same_task_object(self, client, tw_env):
+        """update_task() returns the same task instance."""
+        t = _add_task(tw_env, "Task", tags=["gitlab"])
+        result = client.update_task(t, description="Updated")
 
-        mock_tw = _make_mock_tw()
-        task = _make_mock_task(tags=["gitlab"])
-
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            client.update_task(
-                task,
-                priority="H",
-                tags=["gitlab", "feature"],
-                due="2026-04-01",
-            )
-
-        assert task._data["priority"] == "H"
-        assert task._data["tags"] == ["gitlab", "feature"]
-        assert task._data["due"] == "2026-04-01"
-
-    def test_returns_updated_task(self, config):
-        """update_task() returns the (same) task object."""
-        from tw_gitlab_sync.tw_client import TWClient
-
-        mock_tw = _make_mock_tw()
-        task = _make_mock_task(tags=["gitlab"])
-
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            result = client.update_task(task, description="Updated")
-
-        assert result is task
+        assert result is t
 
 
 # ---------------------------------------------------------------------------
@@ -454,18 +354,22 @@ class TestUpdateTask:
 # ---------------------------------------------------------------------------
 
 class TestCompleteTask:
-    def test_calls_done_on_task(self, config):
-        """complete_task() should call task.done()."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_task_is_completed_in_taskwarrior(self, client, tw_env):
+        """complete_task() marks the real task as completed in Taskwarrior."""
+        t = _add_task(tw_env, "Complete me", tags=["gitlab"])
 
-        mock_tw = _make_mock_tw()
-        task = _make_mock_task(tags=["gitlab"])
+        client.complete_task(t)
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            client.complete_task(task)
+        pending = list(tw_env["tw"].tasks.filter(status="pending"))
+        assert len(pending) == 0
 
-        task.done.assert_called_once()
+    def test_completed_task_not_returned_by_get_synced(self, client, tw_env):
+        """After complete_task(), get_synced_tasks() no longer returns the task."""
+        t = _add_task(tw_env, "Complete me", tags=["gitlab"])
+
+        client.complete_task(t)
+
+        assert client.get_synced_tasks() == []
 
 
 # ---------------------------------------------------------------------------
@@ -473,105 +377,71 @@ class TestCompleteTask:
 # ---------------------------------------------------------------------------
 
 class TestSentinel:
-    def test_sentinel_set_during_create(self, config):
-        """
-        TW_GITLAB_SYNC_ACTIVE should be '1' while create_task runs.
+    def test_sentinel_set_during_create(self, client, tw_env):
+        """TW_GITLAB_SYNC_ACTIVE='1' is visible at the moment Task.save() runs."""
+        from unittest.mock import patch  # @mock-exempt: observes sentinel env var during save; real save still runs
+        from tasklib import Task as TLibTask
 
-        The sentinel prevents on-modify hooks from echoing changes back to
-        GitLab when the daemon creates/updates tasks via TWClient.
-        (DEC-SYNC-002)
-        """
-        from tw_gitlab_sync.tw_client import TWClient
+        sentinel_snapshots = []
+        original_save = TLibTask.save
 
-        mock_tw = _make_mock_tw()
-        sentinel_values = []
+        def observing_save(task_instance):
+            # Capture env var state, then call the real save
+            sentinel_snapshots.append(os.environ.get("TW_GITLAB_SYNC_ACTIVE"))
+            original_save(task_instance)
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            with patch(f"{TW_CLIENT_MODULE}.Task") as MockTask:
-                mock_task = MagicMock()
-                mock_task._data = {}
-                mock_task.__setitem__ = lambda self, k, v: mock_task._data.__setitem__(k, v)
-                mock_task.__getitem__ = lambda self, k: mock_task._data.get(k)
+        os.environ.pop("TW_GITLAB_SYNC_ACTIVE", None)
+        with patch.object(TLibTask, "save", observing_save):  # @mock-exempt: wraps real save to observe sentinel; real save still runs
+            client.create_task("Sentinel test")
 
-                # Capture the sentinel value when save() is called
-                def capture_sentinel():
-                    sentinel_values.append(os.environ.get("TW_GITLAB_SYNC_ACTIVE"))
-                mock_task.save.side_effect = capture_sentinel
+        assert "1" in sentinel_snapshots
 
-                MockTask.return_value = mock_task
-
-                client = TWClient(config)
-                client.create_task("Test sentinel")
-
-        # Sentinel should have been '1' during save
-        assert "1" in sentinel_values
-
-    def test_sentinel_cleared_after_create(self, config):
-        """TW_GITLAB_SYNC_ACTIVE must be unset after create_task completes."""
-        from tw_gitlab_sync.tw_client import TWClient
-
-        # Ensure it's not set before
+    def test_sentinel_cleared_after_create(self, client, tw_env):
+        """TW_GITLAB_SYNC_ACTIVE is unset after create_task completes."""
         os.environ.pop("TW_GITLAB_SYNC_ACTIVE", None)
 
-        mock_tw = _make_mock_tw()
-
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            with patch(f"{TW_CLIENT_MODULE}.Task") as MockTask:
-                mock_task = MagicMock()
-                mock_task._data = {}
-                mock_task.__setitem__ = lambda self, k, v: mock_task._data.__setitem__(k, v)
-                mock_task.__getitem__ = lambda self, k: mock_task._data.get(k)
-                MockTask.return_value = mock_task
-
-                client = TWClient(config)
-                client.create_task("Test sentinel cleared")
+        client.create_task("After create sentinel")
 
         assert os.environ.get("TW_GITLAB_SYNC_ACTIVE") is None
 
-    def test_sentinel_set_during_update(self, config):
-        """TW_GITLAB_SYNC_ACTIVE should be '1' while update_task runs."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_sentinel_set_during_update(self, client, tw_env):
+        """TW_GITLAB_SYNC_ACTIVE='1' is visible at the moment update saves."""
+        from unittest.mock import patch  # @mock-exempt: observes sentinel env var during save; real save still runs
+        from tasklib import Task as TLibTask
 
-        mock_tw = _make_mock_tw()
-        task = _make_mock_task(tags=["gitlab"])
-        sentinel_values = []
+        t = _add_task(tw_env, "Update sentinel", tags=["gitlab"])
+        sentinel_snapshots = []
+        original_save = TLibTask.save
 
-        def capture_sentinel():
-            sentinel_values.append(os.environ.get("TW_GITLAB_SYNC_ACTIVE"))
-        task.save.side_effect = capture_sentinel
-
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            client.update_task(task, description="Changed")
-
-        assert "1" in sentinel_values
-
-    def test_sentinel_cleared_after_update(self, config):
-        """TW_GITLAB_SYNC_ACTIVE must be unset after update_task completes."""
-        from tw_gitlab_sync.tw_client import TWClient
+        def observing_save(task_instance):
+            sentinel_snapshots.append(os.environ.get("TW_GITLAB_SYNC_ACTIVE"))
+            original_save(task_instance)
 
         os.environ.pop("TW_GITLAB_SYNC_ACTIVE", None)
-        mock_tw = _make_mock_tw()
-        task = _make_mock_task(tags=["gitlab"])
+        with patch.object(TLibTask, "save", observing_save):  # @mock-exempt: wraps real save to observe sentinel; real save still runs
+            client.update_task(t, description="Updated")
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            client.update_task(task, description="Changed")
+        assert "1" in sentinel_snapshots
+
+    def test_sentinel_cleared_after_update(self, client, tw_env):
+        """TW_GITLAB_SYNC_ACTIVE is unset after update_task completes."""
+        os.environ.pop("TW_GITLAB_SYNC_ACTIVE", None)
+        t = _add_task(tw_env, "After update sentinel", tags=["gitlab"])
+
+        client.update_task(t, description="Done")
 
         assert os.environ.get("TW_GITLAB_SYNC_ACTIVE") is None
 
-    def test_sentinel_cleared_even_on_exception(self, config):
-        """TW_GITLAB_SYNC_ACTIVE must be unset even if save() raises."""
-        from tw_gitlab_sync.tw_client import TWClient
+    def test_sentinel_cleared_on_save_exception(self, client, tw_env):
+        """TW_GITLAB_SYNC_ACTIVE is cleared even when save() raises."""
+        from unittest.mock import patch  # @mock-exempt: forces an exception to test finally-block cleanup; no real save possible in error path
+        from tasklib import Task as TLibTask
 
         os.environ.pop("TW_GITLAB_SYNC_ACTIVE", None)
-        mock_tw = _make_mock_tw()
-        task = _make_mock_task(tags=["gitlab"])
-        task.save.side_effect = RuntimeError("Taskwarrior blew up")
+        t = _add_task(tw_env, "Exception task", tags=["gitlab"])
 
-        with patch(f"{TW_CLIENT_MODULE}.TaskWarrior", return_value=mock_tw):
-            client = TWClient(config)
-            with pytest.raises(RuntimeError):
-                client.update_task(task, description="Changed")
+        with patch.object(TLibTask, "save", side_effect=RuntimeError("TW exploded")):  # @mock-exempt: forces exception path to verify sentinel cleanup
+            with pytest.raises(RuntimeError, match="TW exploded"):
+                client.update_task(t, description="This will fail")
 
         assert os.environ.get("TW_GITLAB_SYNC_ACTIVE") is None
